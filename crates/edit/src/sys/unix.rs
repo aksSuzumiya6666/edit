@@ -9,7 +9,8 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::fs::File;
 use std::mem::{self, ManuallyDrop, MaybeUninit};
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::fd::FromRawFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::ptr::{self, NonNull, null_mut};
 use std::{io, time};
@@ -88,7 +89,6 @@ pub unsafe fn virtual_commit(base: NonNull<u8>, size: usize) -> io::Result<()> {
 struct State {
     stdin: libc::c_int,
     stdin_flags: libc::c_int,
-    stdout: libc::c_int,
     stdout_initial_termios: Option<libc::termios>,
     resize_pending: bool,
     // Buffer for incomplete UTF-8 sequences (max 4 bytes needed)
@@ -98,8 +98,7 @@ struct State {
 
 static mut STATE: State = State {
     stdin: libc::STDIN_FILENO,
-    stdin_flags: 0,
-    stdout: libc::STDOUT_FILENO,
+    stdin_flags: -1,
     stdout_initial_termios: None,
     resize_pending: false,
     utf8_buf: [0; 4],
@@ -142,7 +141,7 @@ pub fn switch_modes() -> io::Result<()> {
 
         // Get the original terminal modes so we can disable raw mode on exit.
         let mut termios = MaybeUninit::<libc::termios>::uninit();
-        check_int_return(libc::tcgetattr(STATE.stdout, termios.as_mut_ptr()))?;
+        check_int_return(libc::tcgetattr(libc::STDOUT_FILENO, termios.as_mut_ptr()))?;
         let mut termios = termios.assume_init();
         STATE.stdout_initial_termios = Some(termios);
 
@@ -165,7 +164,14 @@ pub fn switch_modes() -> io::Result<()> {
             | libc::ICRNL
             // Disable software flow control.
             | libc::IXON
+            // Disable sending of start/stop characters.
+            | libc::IXOFF
         );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // Disable translating uppercase characters to lowercase.
+            termios.c_iflag &= !libc::IUCLC;
+        }
         // Disable output processing.
         termios.c_oflag &= !libc::OPOST;
         termios.c_cflag &= !(
@@ -174,8 +180,11 @@ pub fn switch_modes() -> io::Result<()> {
             // Disable parity generation.
             | libc::PARENB
         );
-        // Set character size back to 8 bits.
-        termios.c_cflag |= libc::CS8;
+        termios.c_cflag |=
+            // Set character size back to 8 bits.
+            libc::CS8
+            // Allow input to be received.
+            | libc::CREAD;
         termios.c_lflag &= !(
             // Disable signal generation (SIGINT, SIGTSTP, SIGQUIT).
             libc::ISIG
@@ -188,12 +197,22 @@ pub fn switch_modes() -> io::Result<()> {
             // Disable extended input processing (e.g. Ctrl-V).
             | libc::IEXTEN
         );
+        // Reset the TTY to standard blocking behavior (min 1 byte & no timeout).
+        termios.c_cc[libc::VMIN] = 1;
+        termios.c_cc[libc::VTIME] = 0;
 
-        // Set the terminal to raw mode.
-        termios.c_lflag &= !(libc::ICANON | libc::ECHO);
-        check_int_return(libc::tcsetattr(STATE.stdout, libc::TCSANOW, &termios))?;
+        termios_setattr(libc::STDOUT_FILENO, &termios)
+    }
+}
 
-        Ok(())
+fn termios_setattr(fd: c_int, termios: &libc::termios) -> io::Result<()> {
+    loop {
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, termios) } == 0 {
+            return Ok(());
+        }
+        if errno() != libc::EINTR {
+            return Err(last_os_error());
+        }
     }
 }
 
@@ -205,7 +224,12 @@ impl Drop for Deinit {
             #[allow(static_mut_refs)]
             if let Some(termios) = STATE.stdout_initial_termios.take() {
                 // Restore the original terminal modes.
-                libc::tcsetattr(STATE.stdout, libc::TCSANOW, &termios);
+                _ = termios_setattr(libc::STDOUT_FILENO, &termios);
+            }
+
+            if STATE.stdin_flags != -1 {
+                libc::fcntl(STATE.stdin, libc::F_SETFL, STATE.stdin_flags);
+                STATE.stdin_flags = -1;
             }
         }
     }
@@ -213,7 +237,7 @@ impl Drop for Deinit {
 
 pub fn get_window_size() -> io::Result<Size> {
     let mut winsz: libc::winsize = unsafe { mem::zeroed() };
-    let ret = unsafe { libc::ioctl(STATE.stdout, libc::TIOCGWINSZ, &raw mut winsz) };
+    let ret = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut winsz) };
     if ret != 0 {
         Err(last_os_error())
     } else if winsz.ws_row == 0 || winsz.ws_col == 0 {
@@ -345,30 +369,42 @@ pub fn read_stdin(
 }
 
 pub fn write_stdout(text: &str) {
-    if text.is_empty() {
-        return;
-    }
+    let mut buf = text.as_bytes();
 
-    // If we don't set the TTY to blocking mode,
-    // the write will potentially fail with EAGAIN.
-    set_tty_nonblocking(false);
+    while !buf.is_empty() {
+        let chunk = &buf[..buf.len().min(GIBI)];
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, chunk.as_ptr().cast(), chunk.len()) };
 
-    let buf = text.as_bytes();
-    let mut written = 0;
-
-    while written < buf.len() {
-        let w = &buf[written..];
-        let w = &buf[..w.len().min(GIBI)];
-        let n = unsafe { libc::write(STATE.stdout, w.as_ptr().cast(), w.len()) };
-
-        if n >= 0 {
-            written += n as usize;
+        if n > 0 {
+            buf = &buf[n as usize..];
             continue;
         }
 
-        let err = errno();
-        if err != libc::EINTR {
-            return;
+        if n == 0 {
+            return; // broken pipe
+        }
+
+        #[allow(unreachable_patterns, reason = "On Linux EAGAIN and EWOULDBLOCK are the same")]
+        match errno() {
+            libc::EINTR => continue,
+            libc::EAGAIN | libc::EWOULDBLOCK => {
+                // Block until it becomes writable
+                let mut pollfd =
+                    libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
+                loop {
+                    let ret = unsafe { libc::poll(&mut pollfd, 1, -1) };
+                    if ret >= 0 {
+                        if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                            return; // broken pipe
+                        }
+                        break;
+                    }
+                    if errno() != libc::EINTR {
+                        return; // broken pipe
+                    }
+                }
+            }
+            _ => return, // broken pipe
         }
     }
 }
@@ -389,23 +425,17 @@ fn set_tty_nonblocking(nonblock: bool) {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileId {
-    st_dev: libc::dev_t,
-    st_ino: libc::ino_t,
+    dev: u64,
+    ino: u64,
 }
 
 /// Returns a unique identifier for the given file by handle or path.
 pub fn file_id(file: Option<&File>, path: &Path) -> io::Result<FileId> {
-    let file = match file {
-        Some(f) => f,
-        None => &File::open(path)?,
+    let metadata = match file {
+        Some(file) => file.metadata()?,
+        None => std::fs::metadata(path)?,
     };
-
-    unsafe {
-        let mut stat = MaybeUninit::<libc::stat>::uninit();
-        check_int_return(libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()))?;
-        let stat = stat.assume_init();
-        Ok(FileId { st_dev: stat.st_dev, st_ino: stat.st_ino })
-    }
+    Ok(FileId { dev: metadata.dev(), ino: metadata.ino() })
 }
 
 unsafe fn load_library(name: *const c_char) -> io::Result<NonNull<c_void>> {
@@ -561,7 +591,7 @@ where
 pub fn preferred_languages(arena: &Arena) -> BVec<'_, &'_ str> {
     let mut locales = BVec::empty();
 
-    for key in ["LANGUAGE", "LC_ALL", "LANG"] {
+    for key in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(key)
             && !val.is_empty()
         {
@@ -574,11 +604,38 @@ pub fn preferred_languages(arena: &Arena) -> BVec<'_, &'_ str> {
             }
 
             locales.extend_sloppy(arena, val.split(':').filter(|s| !s.is_empty()));
-            break;
+            if !locales.is_empty() {
+                break;
+            }
         }
     }
 
     locales
+}
+
+#[cfg(test)]
+pub fn memfd() -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let fd = check_int_return(libc::memfd_create(c"edit".as_ptr(), libc::MFD_CLOEXEC))?;
+        Ok(File::from_raw_fd(fd))
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let stream = libc::tmpfile();
+        if stream.is_null() {
+            return Err(last_os_error());
+        }
+
+        // Duplicate the descriptor so that closing the C stream doesn't close our file.
+        let file = check_int_return(libc::fcntl(libc::fileno(stream), libc::F_DUPFD_CLOEXEC, 0))
+            .map(|fd| File::from_raw_fd(fd));
+        let close = check_int_return(libc::fclose(stream));
+        let file = file?;
+        close?;
+
+        Ok(file)
+    }
 }
 
 #[inline]
